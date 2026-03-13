@@ -1,0 +1,7 @@
+.DS_Store
+blood_group_env/
+__pycache__/
+uploads/
+node_modules/
+frontend/node_modules/
+models/
