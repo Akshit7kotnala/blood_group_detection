@@ -58,14 +58,23 @@ function setupEventListeners() {
     uploadArea.addEventListener('dragleave', handleDragLeave);
     uploadArea.addEventListener('drop', handleFileDrop);
     
-    // Click to upload
-    uploadArea.addEventListener('click', () => fileInput.click());
+    // Click to upload, but let action buttons handle their own clicks.
+    uploadArea.addEventListener('click', handleUploadAreaClick);
     
     // Prevent default drag behaviors
     ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
         uploadArea.addEventListener(eventName, preventDefaults, false);
         document.body.addEventListener(eventName, preventDefaults, false);
     });
+}
+
+function handleUploadAreaClick(event) {
+    const interactiveTarget = event.target.closest('button, input, a');
+    if (interactiveTarget) {
+        return;
+    }
+
+    fileInput.click();
 }
 
 function configureScannerAvailability() {
@@ -270,7 +279,7 @@ async function predictBloodGroup(file) {
     } catch (error) {
         console.error('Prediction error:', error);
         showError(`Prediction failed: ${error.message}`);
-        resetToUpload();
+        resetUpload();
     }
 }
 

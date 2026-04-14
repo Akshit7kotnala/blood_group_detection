@@ -14,7 +14,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse, Response
+from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
@@ -33,10 +33,11 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BACKEND_DIR.parent
+PROJECT_ROOT = BACKEND_DIR.parent if (BACKEND_DIR.parent / "models").exists() or (BACKEND_DIR.parent / "frontend").exists() else BACKEND_DIR
 UPLOADS_DIR = PROJECT_ROOT / "uploads"
 STATIC_DIR = PROJECT_ROOT / "static"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
+MODELS_DIR = PROJECT_ROOT / "models"
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -62,7 +63,7 @@ STATIC_DIR.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # Initialize model handler
-model_handler = BloodGroupModelHandler(models_dir=PROJECT_ROOT / "models")
+model_handler = BloodGroupModelHandler(models_dir=MODELS_DIR)
 
 # Pydantic models for API responses
 class PredictionResult(BaseModel):
@@ -137,17 +138,42 @@ async def root():
     if frontend_path.exists():
         return FileResponse(str(frontend_path), media_type="text/html")
     else:
-        return {
-            "message": "Blood Group Detection API",
-            "version": "1.0.0",
-            "status": "active",
-            "endpoints": {
-                "predict": "/predict",
-                "status": "/status",
-                "models": "/models",
-                "docs": "/docs"
-            }
-        }
+        return HTMLResponse(
+            """
+            <!doctype html>
+            <html lang="en">
+            <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <title>Blood Group Detection API</title>
+                <style>
+                    body { font-family: Arial, sans-serif; margin: 0; background: #f7fafc; color: #1a202c; }
+                    main { max-width: 720px; margin: 0 auto; padding: 48px 24px; }
+                    h1 { margin-bottom: 12px; }
+                    p { line-height: 1.6; }
+                    ul { padding-left: 20px; }
+                    a { color: #c53030; }
+                    .card { background: white; border-radius: 16px; padding: 24px; box-shadow: 0 10px 35px rgba(15, 23, 42, 0.08); }
+                </style>
+            </head>
+            <body>
+                <main>
+                    <div class="card">
+                        <h1>Blood Group Detection API</h1>
+                        <p>This Hugging Face Space is running the FastAPI backend for fingerprint-based blood group prediction.</p>
+                        <ul>
+                            <li><a href="/docs">Interactive API docs</a></li>
+                            <li><a href="/status">System status</a></li>
+                            <li><a href="/models">Loaded models</a></li>
+                            <li><a href="/health">Health check</a></li>
+                        </ul>
+                        <p>Use the <code>/predict</code> endpoint to upload a fingerprint image for inference.</p>
+                    </div>
+                </main>
+            </body>
+            </html>
+            """
+        )
 
 @app.get("/status", response_model=SystemStatus)
 async def get_system_status():
@@ -408,11 +434,15 @@ if __name__ == "__main__":
     print("🚀 Starting Blood Group Detection API Server...")
     print("📊 API Documentation: http://localhost:8000/docs")
     print("🔍 Interactive API: http://localhost:8000/redoc")
-    
+
+    app_import_path = "backend.app:app" if (PROJECT_ROOT / "backend").exists() else "app:app"
+
     uvicorn.run(
-        "backend.app:app",
+        app_import_path,
         host="0.0.0.0",
         port=8000,
         reload=True,
-        log_level="info"
+        log_level="info",
+        app_dir=str(PROJECT_ROOT),
+        reload_dirs=[str(PROJECT_ROOT)],
     )

@@ -36,8 +36,7 @@ class BloodGroupModelHandler:
         """
         Initialize the model handler with all 4 trained models
         """
-        default_models_dir = Path(__file__).resolve().parent.parent / "models"
-        self.models_dir = Path(models_dir) if models_dir is not None else default_models_dir
+        self.models_dir = self._resolve_models_dir(models_dir)
         self.models = {}
         self.class_labels = ['A+', 'A-', 'AB+', 'AB-', 'B+', 'B-', 'O+', 'O-']
         
@@ -70,6 +69,25 @@ class BloodGroupModelHandler:
         }
         
         self.load_all_models()
+
+    def _resolve_models_dir(self, models_dir):
+        """Resolve models/ for both the monorepo and standalone backend deployments."""
+        if models_dir is not None:
+            return Path(models_dir)
+
+        current_dir = Path(__file__).resolve().parent
+        candidate_dirs = [
+            Path(os.getenv("MODELS_DIR")) if os.getenv("MODELS_DIR") else None,
+            current_dir / "models",
+            current_dir.parent / "models",
+        ]
+
+        for candidate in candidate_dirs:
+            if candidate is not None and candidate.exists():
+                return candidate
+
+        # Default to a local models/ folder so the container path stays predictable.
+        return current_dir / "models"
     
     def _normalize_only(self, x):
         """Simple normalization for LeNet and AlexNet"""
