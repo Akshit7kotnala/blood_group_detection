@@ -1,1 +1,1 @@
-# Backend package for Blood Group Detection System
+"""Backend package for the blood group detection project."""

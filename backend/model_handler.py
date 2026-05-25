@@ -1,326 +1,285 @@
-#!/usr/bin/env python3
-"""
-Model Handler for Blood Group Detection
-Handles loading, preprocessing, and inference for all 4 models
-"""
+from __future__ import annotations
 
-import os
+from dataclasses import dataclass
 import json
-import numpy as np
-import tensorflow as tf
+import logging
 from pathlib import Path
 import tempfile
+from typing import Any
 import zipfile
-from tensorflow.keras.models import load_model
-from tensorflow.keras.preprocessing import image
-from tensorflow.keras.applications.resnet50 import preprocess_input as resnet_preprocess
-from tensorflow.keras.applications.vgg16 import preprocess_input as vgg_preprocess
-import logging
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras.applications.resnet50 import preprocess_input as resnet_preprocess
+from tensorflow.keras.applications.vgg16 import preprocess_input as vgg16_preprocess
+from tensorflow.keras.models import load_model
+from tensorflow.keras.utils import img_to_array, load_img
+
 logger = logging.getLogger(__name__)
 
 
 class CompatDense(tf.keras.layers.Dense):
-    """Ignore unknown serialization keys from models saved with newer Keras builds."""
+    """Drops keys that older Keras builds do not understand."""
 
     @classmethod
-    def from_config(cls, config):
-        config = dict(config)
-        config.pop("quantization_config", None)
-        return super().from_config(config)
+    def from_config(cls, config: dict[str, Any]) -> "CompatDense":
+        clean_config = dict(config)
+        clean_config.pop("quantization_config", None)
+        return super().from_config(clean_config)
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    name: str
+    filename: str
+    input_size: tuple[int, int]
+    preprocess: str
+    description: str
+    validation_accuracy: float
+
 
 class BloodGroupModelHandler:
-    def __init__(self, models_dir=None):
-        """
-        Initialize the model handler with all 4 trained models
-        """
-        self.models_dir = self._resolve_models_dir(models_dir)
-        self.models = {}
-        self.class_labels = ['A+', 'A-', 'AB+', 'AB-', 'B+', 'B-', 'O+', 'O-']
-        
-        # Model configurations
-        self.model_configs = {
-            'resnet34': {
-                'files': ['resnet34_model.h5'],
-                'preprocess': resnet_preprocess,
-                'input_size': (256, 256),
-                'description': 'ResNet34 with Transfer Learning'
-            },
-            'vgg16': {
-                'files': ['vgg16_model.h5', 'blood_group_detectionvgg16.h5'],
-                'preprocess': vgg_preprocess,
-                'input_size': (256, 256),
-                'description': 'VGG16 with Transfer Learning'
-            },
-            'lenet': {
-                'files': ['model_blood_group_detection_lenet.keras'],
-                'preprocess': self._normalize_only,
-                'input_size': (224, 224),
-                'description': 'LeNet Architecture'
-            },
-            'alexnet': {
-                'files': ['alexnet_model.h5', 'model_blood_group_detection_alextnet.keras'],
-                'preprocess': self._normalize_only,
-                'input_size': (256, 256),
-                'description': 'AlexNet Architecture'
-            }
+    def __init__(self, models_dir: Path, config_path: Path) -> None:
+        self.models_dir = Path(models_dir)
+        self.config_path = Path(config_path)
+        self.class_labels: list[str] = []
+        self.model_specs: dict[str, ModelSpec] = {}
+        self.models: dict[str, Any] = {}
+        self._preprocessors = {
+            "resnet": resnet_preprocess,
+            "vgg16": vgg16_preprocess,
+            "normalize": self._normalize,
         }
-        
-        self.load_all_models()
 
-    def _resolve_models_dir(self, models_dir):
-        """Resolve models/ for both the monorepo and standalone backend deployments."""
-        if models_dir is not None:
-            return Path(models_dir)
+        self._load_config()
+        self._load_models()
 
-        current_dir = Path(__file__).resolve().parent
-        candidate_dirs = [
-            Path(os.getenv("MODELS_DIR")) if os.getenv("MODELS_DIR") else None,
-            current_dir / "models",
-            current_dir.parent / "models",
-        ]
+    @property
+    def loaded_model_count(self) -> int:
+        return sum(model is not None for model in self.models.values())
 
-        for candidate in candidate_dirs:
-            if candidate is not None and candidate.exists():
-                return candidate
+    @property
+    def total_model_count(self) -> int:
+        return len(self.model_specs)
 
-        # Default to a local models/ folder so the container path stays predictable.
-        return current_dir / "models"
-    
-    def _normalize_only(self, x):
-        """Simple normalization for LeNet and AlexNet"""
-        return x / 255.0
-    
-    def _lenet_preprocess(self, x):
-        """Special preprocessing for LeNet - convert to grayscale and normalize"""
-        # Convert RGB to grayscale
-        import tensorflow as tf
-        if len(x.shape) == 4 and x.shape[-1] == 3:
-            # Convert RGB to grayscale using standard weights
-            x = tf.reduce_mean(x, axis=-1, keepdims=True)
-        return x / 255.0
-    
-    def load_all_models(self):
-        """Load all trained models"""
-        logger.info("Loading all models...")
-        
-        for model_name, config in self.model_configs.items():
-            model_path = self._resolve_model_path(config['files'])
-            
-            try:
-                if model_path is not None:
-                    self.models[model_name] = self._load_model_with_fallback(model_path)
-                    logger.info(f"✅ Loaded {model_name} successfully from {model_path.name}")
-                else:
-                    expected_files = ", ".join(config['files'])
-                    logger.warning(f"⚠️ Model file not found for {model_name}. Tried: {expected_files}")
-                    self.models[model_name] = None
-            except Exception as e:
-                logger.error(f"❌ Error loading {model_name}: {str(e)}")
+    def _load_config(self) -> None:
+        with self.config_path.open("r", encoding="utf-8") as file:
+            config = json.load(file)
+
+        self.class_labels = config["class_labels"]
+        self.model_specs = {
+            name: ModelSpec(
+                name=name,
+                filename=details["filename"],
+                input_size=tuple(details["input_size"]),
+                preprocess=details["preprocess"],
+                description=details["description"],
+                validation_accuracy=float(details["validation_accuracy"]),
+            )
+            for name, details in config["models"].items()
+        }
+
+    def _load_models(self) -> None:
+        for model_name, spec in self.model_specs.items():
+            model_path = self.models_dir / spec.filename
+            if not model_path.exists():
+                logger.warning("Model file missing: %s", model_path)
                 self.models[model_name] = None
-        
-        logger.info(f"Loaded {len([m for m in self.models.values() if m is not None])}/4 models")
+                continue
 
-    def _resolve_model_path(self, candidate_files):
-        """Find the first existing filename for a configured model."""
-        for filename in candidate_files:
-            model_path = self.models_dir / filename
-            if model_path.exists():
-                return model_path
-        return None
+            try:
+                self.models[model_name] = self._load_model_file(model_path)
+                logger.info("Loaded %s from %s", model_name, spec.filename)
+            except Exception as exc:
+                logger.exception("Failed to load %s", model_name)
+                self.models[model_name] = None
+                logger.error("%s", exc)
 
-    def _load_model_with_fallback(self, model_path):
-        """Load models with compatibility fallbacks for older/newer Keras formats."""
+    def _load_model_file(self, model_path: Path) -> Any:
         try:
             return load_model(str(model_path), compile=False)
-        except Exception as exc:
-            logger.warning(f"Primary load failed for {model_path.name}: {exc}")
-            if model_path.suffix == ".keras":
-                sanitized_model_path = self._create_sanitized_keras_archive(model_path)
+        except Exception:
+            logger.warning("Retrying model load with compatibility mode: %s", model_path.name)
+
+        if model_path.suffix == ".keras":
+            sanitized_path = self._create_sanitized_keras_copy(model_path)
+            try:
                 return load_model(
-                    str(sanitized_model_path),
+                    str(sanitized_path),
                     compile=False,
                     safe_mode=False,
-                    custom_objects={"Dense": CompatDense}
+                    custom_objects={"Dense": CompatDense},
                 )
-            return load_model(
-                str(model_path),
-                compile=False,
-                safe_mode=False,
-                custom_objects={"Dense": CompatDense}
-            )
+            finally:
+                sanitized_path.unlink(missing_ok=True)
 
-    def _create_sanitized_keras_archive(self, model_path):
-        """Create a temporary .keras archive with unsupported config keys removed."""
+        return load_model(
+            str(model_path),
+            compile=False,
+            custom_objects={"Dense": CompatDense},
+        )
+
+    def _create_sanitized_keras_copy(self, model_path: Path) -> Path:
         temp_file = tempfile.NamedTemporaryFile(suffix=".keras", delete=False)
         temp_file.close()
 
-        with zipfile.ZipFile(model_path, "r") as src, zipfile.ZipFile(temp_file.name, "w") as dst:
-            for member in src.infolist():
-                data = src.read(member.filename)
+        with zipfile.ZipFile(model_path, "r") as source_zip, zipfile.ZipFile(temp_file.name, "w") as target_zip:
+            for member in source_zip.infolist():
+                data = source_zip.read(member.filename)
                 if member.filename == "config.json":
                     config = json.loads(data)
                     self._strip_unsupported_keys(config)
                     data = json.dumps(config).encode("utf-8")
-                dst.writestr(member, data)
+                target_zip.writestr(member, data)
 
         return Path(temp_file.name)
 
-    def _strip_unsupported_keys(self, obj):
-        """Remove keys that break deserialization in the installed Keras version."""
-        if isinstance(obj, dict):
-            obj.pop("quantization_config", None)
-            for value in obj.values():
-                self._strip_unsupported_keys(value)
-        elif isinstance(obj, list):
-            for item in obj:
+    def _strip_unsupported_keys(self, value: Any) -> None:
+        if isinstance(value, dict):
+            value.pop("quantization_config", None)
+            for nested_value in value.values():
+                self._strip_unsupported_keys(nested_value)
+        elif isinstance(value, list):
+            for item in value:
                 self._strip_unsupported_keys(item)
-    
-    def preprocess_image(self, img_path, model_name):
-        """
-        Preprocess image for specific model
-        """
-        config = self.model_configs[model_name]
-        
-        # Load image
-        img = image.load_img(img_path, target_size=config['input_size'])
-        img_array = image.img_to_array(img)
-        img_array = np.expand_dims(img_array, axis=0)
-        
-        # Apply model-specific preprocessing
-        preprocessed = config['preprocess'](img_array)
-        
-        return preprocessed
-    
-    def predict_single_model(self, img_path, model_name):
-        """
-        Make prediction using a single model
-        """
-        if self.models[model_name] is None:
+
+    def _normalize(self, image_array: np.ndarray) -> np.ndarray:
+        return image_array / 255.0
+
+    def _prepare_image(self, image_path: Path, spec: ModelSpec) -> np.ndarray:
+        image = load_img(image_path, target_size=spec.input_size)
+        image_array = img_to_array(image).astype("float32")
+        image_array = np.expand_dims(image_array, axis=0)
+        return self._preprocessors[spec.preprocess](image_array)
+
+    def predict_model(self, image_path: Path, model_name: str) -> dict[str, Any]:
+        spec = self.model_specs[model_name]
+        model = self.models[model_name]
+
+        if model is None:
             return {
-                'error': f'Model {model_name} not loaded',
-                'prediction': None,
-                'confidence': 0.0,
-                'probabilities': {}
+                "prediction": None,
+                "confidence": 0.0,
+                "probabilities": {},
+                "description": spec.description,
+                "validation_accuracy": spec.validation_accuracy,
+                "error": "Model is not loaded.",
             }
-        
+
         try:
-            # Preprocess image
-            preprocessed_img = self.preprocess_image(img_path, model_name)
-            
-            # Make prediction
-            predictions = self.models[model_name].predict(preprocessed_img, verbose=0)
-            predicted_class_idx = np.argmax(predictions[0])
-            confidence = float(predictions[0][predicted_class_idx])
-            
-            # Create probability dictionary
-            probabilities = {
-                self.class_labels[i]: float(predictions[0][i]) 
-                for i in range(len(self.class_labels))
-            }
-            
-            return {
-                'model_name': model_name,
-                'prediction': self.class_labels[predicted_class_idx],
-                'confidence': confidence,
-                'probabilities': probabilities,
-                'description': self.model_configs[model_name]['description']
-            }
-            
-        except Exception as e:
-            logger.error(f"Error in prediction for {model_name}: {str(e)}")
-            return {
-                'error': f'Prediction error: {str(e)}',
-                'prediction': None,
-                'confidence': 0.0,
-                'probabilities': {}
-            }
-    
-    def predict_all_models(self, img_path):
-        """
-        Make predictions using all loaded models
-        """
-        results = {}
-        
-        for model_name in self.model_configs.keys():
-            results[model_name] = self.predict_single_model(img_path, model_name)
-        
-        # Use ResNet34 as the final prediction when it is available.
-        valid_predictions = [
-            result for result in results.values() 
-            if result.get('prediction') is not None
-        ]
-        
-        resnet_prediction = results.get('resnet34', {})
+            prepared_image = self._prepare_image(image_path, spec)
+            prediction_scores = model.predict(prepared_image, verbose=0)[0]
+            winner_index = int(np.argmax(prediction_scores))
 
-        if resnet_prediction.get('prediction') is not None:
-            consensus = resnet_prediction['prediction']
-            consensus_confidence = resnet_prediction['confidence']
-            consensus_source = 'resnet34'
-        elif valid_predictions:
-            fallback_prediction = max(valid_predictions, key=lambda pred: pred['confidence'])
-            consensus = fallback_prediction['prediction']
-            consensus_confidence = fallback_prediction['confidence']
-            consensus_source = fallback_prediction.get('model_name', 'fallback')
-        else:
-            consensus = "Unable to determine"
-            consensus_confidence = 0.0
-            consensus_source = 'none'
-        
-        results['consensus'] = {
-            'prediction': consensus,
-            'confidence': float(consensus_confidence),
-            'voting_models': len(valid_predictions),
-            'source_model': consensus_source
+            return {
+                "prediction": self.class_labels[winner_index],
+                "confidence": float(prediction_scores[winner_index]),
+                "probabilities": {
+                    label: float(score)
+                    for label, score in zip(self.class_labels, prediction_scores)
+                },
+                "description": spec.description,
+                "validation_accuracy": spec.validation_accuracy,
+                "error": None,
+            }
+        except Exception as exc:
+            logger.exception("Prediction failed for %s", model_name)
+            return {
+                "prediction": None,
+                "confidence": 0.0,
+                "probabilities": {},
+                "description": spec.description,
+                "validation_accuracy": spec.validation_accuracy,
+                "error": str(exc),
+            }
+
+    def predict_all(self, image_path: Path) -> dict[str, Any]:
+        predictions = {
+            model_name: self.predict_model(image_path, model_name)
+            for model_name in self.model_specs
         }
-        
-        return results
-    
-    def get_model_info(self):
-        """Get information about all models"""
-        info = {}
-        for model_name, config in self.model_configs.items():
-            model_loaded = self.models[model_name] is not None
-            info[model_name] = {
-                'description': config['description'],
-                'loaded': model_loaded,
-                'input_size': config['input_size']
-            }
-            
-            if model_loaded:
-                try:
-                    info[model_name]['parameters'] = str(self.models[model_name].count_params())
-                except:
-                    info[model_name]['parameters'] = 'Unknown'
-            else:
-                info[model_name]['parameters'] = 'Not loaded'
-        
-        return info
+        return {
+            "predictions": predictions,
+            "consensus": self._build_consensus(predictions),
+        }
 
-# Example usage and testing
-if __name__ == "__main__":
-    # Initialize handler
-    handler = BloodGroupModelHandler()
-    
-    # Test with a sample image (update path as needed)
-    test_image = "test_images/sample_fingerprint.jpg"
-    
-    if os.path.exists(test_image):
-        results = handler.predict_all_models(test_image)
-        
-        print("🔮 Prediction Results:")
-        print("=" * 50)
-        
-        for model_name, result in results.items():
-            if model_name != 'consensus':
-                if 'error' in result:
-                    print(f"{model_name}: {result['error']}")
-                else:
-                    print(f"{model_name}: {result['prediction']} ({result['confidence']:.3f})")
-        
-        print(f"\n🏆 Consensus: {results['consensus']['prediction']} "
-              f"({results['consensus']['confidence']:.3f})")
-    else:
-        print("Test image not found. Please add a test image to run predictions.")
+    def _build_consensus(self, predictions: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        valid_predictions: list[dict[str, Any]] = []
+
+        for model_name, result in predictions.items():
+            if not result["prediction"] or not result["probabilities"]:
+                continue
+            valid_predictions.append(
+                {
+                    "name": model_name,
+                    "prediction": result["prediction"],
+                    "probabilities": result["probabilities"],
+                    "weight": self.model_specs[model_name].validation_accuracy,
+                }
+            )
+
+        if not valid_predictions:
+            return {
+                "prediction": "Unavailable",
+                "confidence": 0.0,
+                "method": "weighted_probability_voting",
+                "voting_models": 0,
+                "weights_used": {},
+                "class_probabilities": {},
+                "source_model": "none",
+            }
+
+        total_weight = sum(item["weight"] for item in valid_predictions) or float(len(valid_predictions))
+        normalized_weights = {
+            item["name"]: item["weight"] / total_weight if total_weight else 0.0
+            for item in valid_predictions
+        }
+
+        class_scores = {label: 0.0 for label in self.class_labels}
+        for item in valid_predictions:
+            for label, probability in item["probabilities"].items():
+                class_scores[label] += normalized_weights[item["name"]] * float(probability)
+
+        prediction = max(class_scores, key=class_scores.get)
+        source_model = max(
+            valid_predictions,
+            key=lambda item: normalized_weights[item["name"]] * item["probabilities"][prediction],
+        )["name"]
+
+        return {
+            "prediction": prediction,
+            "confidence": float(class_scores[prediction]),
+            "method": "weighted_probability_voting",
+            "voting_models": len(valid_predictions),
+            "weights_used": {
+                name: float(weight)
+                for name, weight in normalized_weights.items()
+            },
+            "class_probabilities": {
+                label: float(score)
+                for label, score in class_scores.items()
+            },
+            "source_model": source_model,
+        }
+
+    def get_model_info(self) -> dict[str, dict[str, Any]]:
+        info: dict[str, dict[str, Any]] = {}
+        for model_name, spec in self.model_specs.items():
+            model = self.models[model_name]
+            info[model_name] = {
+                "filename": spec.filename,
+                "description": spec.description,
+                "input_size": list(spec.input_size),
+                "validation_accuracy": spec.validation_accuracy,
+                "loaded": model is not None,
+            }
+
+            if model is not None:
+                try:
+                    info[model_name]["parameters"] = int(model.count_params())
+                except Exception:
+                    info[model_name]["parameters"] = "unknown"
+            else:
+                info[model_name]["parameters"] = "not loaded"
+
+        return info

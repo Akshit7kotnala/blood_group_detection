@@ -1,0 +1,42 @@
+{
+  "class_labels": [
+    "A+",
+    "A-",
+    "AB+",
+    "AB-",
+    "B+",
+    "B-",
+    "O+",
+    "O-"
+  ],
+  "models": {
+    "resnet34": {
+      "filename": "resnet34_model.h5",
+      "input_size": [256, 256],
+      "preprocess": "resnet",
+      "description": "ResNet34 transfer-learning model.",
+      "validation_accuracy": 0.8142
+    },
+    "vgg16": {
+      "filename": "vgg16_model.h5",
+      "input_size": [256, 256],
+      "preprocess": "vgg16",
+      "description": "VGG16 transfer-learning model.",
+      "validation_accuracy": 0.7375
+    },
+    "lenet": {
+      "filename": "lenet_model.keras",
+      "input_size": [224, 224],
+      "preprocess": "normalize",
+      "description": "LeNet custom CNN model.",
+      "validation_accuracy": 0.495
+    },
+    "alexnet": {
+      "filename": "alexnet_model.keras",
+      "input_size": [256, 256],
+      "preprocess": "normalize",
+      "description": "AlexNet custom CNN model.",
+      "validation_accuracy": 0.1825
+    }
+  }
+}
